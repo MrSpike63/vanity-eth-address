@@ -36,7 +36,7 @@
 #include "cpu_curve_math.h"
 #include "cpu_keccak.h"
 #include "cpu_math.h"
-
+#include "tron_utils.h"
 
 #define OUTPUT_BUFFER_SIZE 10000
 
@@ -177,7 +177,7 @@ uint64_t milliseconds() {
 }
 
 
-void host_thread(int device, int device_index, int score_method, int mode, Address origin_address, Address deployer_address, _uint256 bytecode) {
+void host_thread(int device, int device_index, int score_method, int mode, bool tron_mode, Address origin_address, Address deployer_address, _uint256 bytecode) {
     uint64_t GRID_WORK = ((uint64_t)BLOCK_SIZE * (uint64_t)GRID_SIZE * (uint64_t)THREAD_WORK);
 
     CurvePoint* block_offsets = 0;
@@ -530,6 +530,7 @@ void print_speeds(int num_devices, int* device_ids, double* speeds) {
 int main(int argc, char *argv[]) {
     int score_method = -1; // 0 = leading zeroes, 1 = zeros
     int mode = 0; // 0 = address, 1 = contract, 2 = create2 contract, 3 = create3 proxy contract
+    bool tron_mode = false;
     char* input_file = 0;
     char* input_address = 0;
     char* input_deployer_address = 0;
@@ -568,6 +569,9 @@ int main(int argc, char *argv[]) {
         } else if  (strcmp(argv[i], "--work-scale") == 0 || strcmp(argv[i], "-w") == 0) {
             GRID_SIZE = 1U << atoi(argv[i + 1]);
             i += 2;
+        } else if (strcmp(argv[i], "--tron") == 0 || strcmp(argv[i], "-t") == 0) {
+            tron_mode = true;
+            i++;
         } else {
             i++;
         }
@@ -718,7 +722,7 @@ int main(int argc, char *argv[]) {
     std::vector<std::thread> threads;
     uint64_t global_start_time = milliseconds();
     for (int i = 0; i < num_devices; i++) {
-        std::thread th(host_thread, device_ids[i], i, score_method, mode, origin_address, deployer_address, bytecode_hash);
+        std::thread th(host_thread, device_ids[i], i, score_method, mode, tron_mode, origin_address, deployer_address, bytecode_hash);
         threads.push_back(move(th));
     }
 
@@ -763,10 +767,57 @@ int main(int argc, char *argv[]) {
                             Address a = addresses[i];
                             uint64_t time = (m.time - global_start_time) / 1000;
 
-                            if (mode == 0 || mode == 1) {
-                                printf("Elapsed: %06u Score: %02u Private Key: 0x%08x%08x%08x%08x%08x%08x%08x%08x Address: 0x%08x%08x%08x%08x%08x\n", (uint32_t)time, score, k.a, k.b, k.c, k.d, k.e, k.f, k.g, k.h, a.a, a.b, a.c, a.d, a.e);
-                            } else if (mode == 2 || mode == 3) {
-                                printf("Elapsed: %06u Score: %02u Salt: 0x%08x%08x%08x%08x%08x%08x%08x%08x Address: 0x%08x%08x%08x%08x%08x\n", (uint32_t)time, score, k.a, k.b, k.c, k.d, k.e, k.f, k.g, k.h, a.a, a.b, a.c, a.d, a.e);
+                        if (tron_mode) {
+                            std::vector<Address> address_batch_vector;
+                            address_batch_vector.reserve(m.results_count);
+                            for (int i = 0; i < m.results_count; i++) {
+                                address_batch_vector.push_back(addresses[i]);
+                            }
+                            std::vector<std::string> tron_display_strings = batch_addresses_to_tron_gpu(address_batch_vector);
+
+                            bool gpu_conversion_ok = tron_display_strings.size() == static_cast<size_t>(m.results_count);
+                            if (!gpu_conversion_ok) {
+                                fprintf(stderr, "\nError: GPU TRON address conversion failed or returned incorrect count (expected %d, got %zu). Check CUDA errors if any. Printing may be affected.\n", m.results_count, tron_display_strings.size());
+                                // As a simple fallback, could clear tron_display_strings to force error string on each,
+                                // or implement full CPU fallback if critical. For now, just warn.
+                            }
+
+                            for (int i = 0; i < m.results_count; i++) {
+                                _uint256 k = m.results[i];
+                                int score = m.scores[i];
+                                Address a = addresses[i]; // Still useful for context or if we had a CPU fallback
+                                uint64_t time = (m.time - global_start_time) / 1000;
+                                std::string display_address_str = "ERROR_GPU_CONV"; // Default error string
+
+                                if (gpu_conversion_ok && i < tron_display_strings.size()) {
+                                   display_address_str = tron_display_strings[i];
+                                } else if (!gpu_conversion_ok) {
+                                    // If conversion failed generally, could use CPU fallback for this specific address
+                                    // display_address_str = cpu_to_tron_base58check(a);
+                                    // For now, stick to ERROR_GPU_CONV if batch failed.
+                                }
+
+
+                                if (mode == 0 || mode == 1) { // Modes that output "Private Key"
+                                    printf("Elapsed: %06u Score: %02u Private Key: 0x%08x%08x%08x%08x%08x%08x%08x%08x Address: %s\n", (uint32_t)time, score, k.a, k.b, k.c, k.d, k.e, k.f, k.g, k.h, display_address_str.c_str());
+                                } else if (mode == 2 || mode == 3) { // Modes that output "Salt"
+                                    printf("Elapsed: %06u Score: %02u Salt: 0x%08x%08x%08x%08x%08x%08x%08x%08x Address: %s\n", (uint32_t)time, score, k.a, k.b, k.c, k.d, k.e, k.f, k.g, k.h, display_address_str.c_str());
+                                }
+                            }
+                        } else { // Not tron_mode, use original hex printing
+                            for (int i = 0; i < m.results_count; i++) {
+                                _uint256 k = m.results[i];
+                                int score = m.scores[i];
+                                Address a = addresses[i];
+                                uint64_t time = (m.time - global_start_time) / 1000;
+                                char original_address_hex[41];
+                                snprintf(original_address_hex, sizeof(original_address_hex), "%08x%08x%08x%08x%08x", a.a, a.b, a.c, a.d, a.e);
+
+                                if (mode == 0 || mode == 1) { // Modes that output "Private Key"
+                                    printf("Elapsed: %06u Score: %02u Private Key: 0x%08x%08x%08x%08x%08x%08x%08x%08x Address: 0x%s\n", (uint32_t)time, score, k.a, k.b, k.c, k.d, k.e, k.f, k.g, k.h, original_address_hex);
+                                } else if (mode == 2 || mode == 3) { // Modes that output "Salt"
+                                    printf("Elapsed: %06u Score: %02u Salt: 0x%08x%08x%08x%08x%08x%08x%08x%08x Address: 0x%s\n", (uint32_t)time, score, k.a, k.b, k.c, k.d, k.e, k.f, k.g, k.h, original_address_hex);
+                                }
                             }
                         }
 
