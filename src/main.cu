@@ -49,6 +49,14 @@ __constant__ CurvePoint thread_offsets[BLOCK_SIZE];
 __constant__ CurvePoint addends[THREAD_WORK - 1];
 __device__ uint64_t device_memory[2 + OUTPUT_BUFFER_SIZE * 3];
 
+__constant__ uint8_t device_prefix[40];  // prefix nibbles (index 0 = first char)
+__constant__ int device_prefix_len;      // length in nibbles (hex chars)
+
+__constant__ uint8_t device_suffix[40];  // suffix nibbles, reversed (index 0 = last char)
+__constant__ int device_suffix_len;      // length in nibbles (hex chars)
+
+__constant__ uint32_t device_leading_char_target;  // target nibble for leading char matching
+
 __device__ int count_zero_bytes(uint32_t x) {
     int n = 0;
     n += ((x & 0xFF) == 0);
@@ -68,25 +76,123 @@ __device__ int score_zero_bytes(Address a) {
     return n;
 }
 
+__device__ int count_letters(uint32_t x) {
+    int n = 0;
+    for (int i = 0; i < 8; i++) {
+        uint8_t nibble = (x >> (i * 4)) & 0xF;
+        n += (nibble >= 0xa && nibble <= 0xf);  // a-f
+    }
+    return n;
+}
+
+__device__ int score_letters(Address a) {
+    int n = 0;
+    n += count_letters(a.a);
+    n += count_letters(a.b);
+    n += count_letters(a.c);
+    n += count_letters(a.d);
+    n += count_letters(a.e);
+    return n;
+}
+
+__device__ int count_numbers(uint32_t x) {
+    int n = 0;
+    for (int i = 0; i < 8; i++) {
+        uint8_t nibble = (x >> (i * 4)) & 0xF;
+        n += (nibble <= 0x9);  // 0-9
+    }
+    return n;
+}
+
+__device__ int score_numbers(Address a) {
+    int n = 0;
+    n += count_numbers(a.a);
+    n += count_numbers(a.b);
+    n += count_numbers(a.c);
+    n += count_numbers(a.d);
+    n += count_numbers(a.e);
+    return n;
+}
+
 __device__ int score_leading_zeros(Address a) {
-    int n = __clz(a.a);
-    if (n == 32) {
-        n += __clz(a.b);
+    uint32_t parts[5] = {a.a, a.b, a.c, a.d, a.e};
+    int start_nibble = device_prefix_len;  // Skip prefix if present
 
-        if (n == 64) {
-            n += __clz(a.c);
+    int count = 0;
+    for (int i = start_nibble; i < 40; i++) {
+        int part_idx = i / 8;           // which uint32_t (0=a, 1=b, etc.)
+        int nibble_idx = 7 - (i % 8);   // which nibble within uint32_t (high to low)
 
-            if (n == 96) {
-                n += __clz(a.d);
+        uint8_t nibble = (parts[part_idx] >> (nibble_idx * 4)) & 0xF;
+        if (nibble == 0) {
+            count++;
+        } else {
+            break;  // stop at first non-zero
+        }
+    }
+    return count;
+}
 
-                if (n == 128) {
-                    n += __clz(a.e);
-                }
-            }
+__device__ int score_leading_char(Address a) {
+    const uint32_t target = device_leading_char_target;
+    uint32_t parts[5] = {a.a, a.b, a.c, a.d, a.e};
+    int start_nibble = device_prefix_len;  // Skip prefix if present
+
+    int count = 0;
+    for (int i = start_nibble; i < 40; i++) {
+        int part_idx = i / 8;           // which uint32_t (0=a, 1=b, etc.)
+        int nibble_idx = 7 - (i % 8);   // which nibble within uint32_t (high to low)
+
+        uint8_t nibble = (parts[part_idx] >> (nibble_idx * 4)) & 0xF;
+        if (nibble == target) {
+            count++;
+        } else {
+            break;  // stop at first mismatch
+        }
+    }
+    return count;
+}
+
+__device__ int score_prefix_match(Address a) {
+    if (device_prefix_len == 0) return 0;
+
+    int prefix_score = 0;
+    uint32_t parts[5] = {a.a, a.b, a.c, a.d, a.e};
+
+    for (int i = 0; i < device_prefix_len; i++) {
+        int part_idx = i / 8;           // which uint32_t (0=a, 1=b, etc.)
+        int nibble_idx = 7 - (i % 8);   // which nibble within uint32_t (high to low)
+
+        uint8_t addr_nibble = (parts[part_idx] >> (nibble_idx * 4)) & 0xF;
+        if (addr_nibble == device_prefix[i]) {
+            prefix_score += 3;  // 3x weight for prefix matches
+        } else {
+            break;  // stop at first mismatch
         }
     }
 
-    return n >> 3;
+    return prefix_score;
+}
+
+__device__ int score_suffix_match(Address a) {
+    if (device_suffix_len == 0) return 0;
+
+    int suffix_score = 0;
+    uint32_t parts[5] = {a.e, a.d, a.c, a.b, a.a};
+
+    for (int i = 0; i < device_suffix_len; i++) {
+        int part_idx = i / 8;      // which uint32_t (0=e, 1=d, etc.)
+        int nibble_idx = i % 8;    // which nibble within uint32_t
+
+        uint8_t addr_nibble = (parts[part_idx] >> (nibble_idx * 4)) & 0xF;
+        if (addr_nibble == device_suffix[i]) {
+            suffix_score += 3;  // 3x weight for suffix matches
+        } else {
+            break;  // stop at first mismatch
+        }
+    }
+
+    return suffix_score;
 }
 
 #ifdef __linux__
@@ -101,6 +207,11 @@ __device__ void handle_output(int score_method, Address a, uint64_t key, bool in
     int score = 0;
     if (score_method == 0) { score = score_leading_zeros(a); }
     else if (score_method == 1) { score = score_zero_bytes(a); }
+    else if (score_method == 2) { score = score_leading_char(a); }
+    else if (score_method == 3) { score = score_letters(a); }
+    else if (score_method == 4) { score = score_numbers(a); }
+    score += score_prefix_match(a);
+    score += score_suffix_match(a);
 
     if (score >= device_memory[1]) {
         atomicMax_ul(&device_memory[1], score);
@@ -119,6 +230,11 @@ __device__ void handle_output2(int score_method, Address a, uint64_t key) {
     int score = 0;
     if (score_method == 0) { score = score_leading_zeros(a); }
     else if (score_method == 1) { score = score_zero_bytes(a); }
+    else if (score_method == 2) { score = score_leading_char(a); }
+    else if (score_method == 3) { score = score_letters(a); }
+    else if (score_method == 4) { score = score_numbers(a); }
+    score += score_prefix_match(a);
+    score += score_suffix_match(a);
 
     if (score >= device_memory[1]) {
         atomicMax_ul(&device_memory[1], score);
@@ -526,26 +642,123 @@ void print_speeds(int num_devices, int* device_ids, double* speeds) {
     }
 }
 
+void print_help() {
+    printf("Vanity Eth Address - Generate Ethereum addresses matching specific patterns\n\n");
+    printf("Usage: ./vanity [OPTIONS]\n\n");
+    printf("Scoring Methods (optional if using --prefix or --suffix):\n");
+    printf("  -lz, --leading-zeros          Count leading zero nibbles (scores after prefix if used)\n");
+    printf("  -lc, --leading-char <char>    Count leading specific character (scores after prefix if used)\n");
+    printf("  -z,  --zeros                  Count zero bytes anywhere in the address\n");
+    printf("  -l,  --letters                Count letter characters (a-f) anywhere in the address\n");
+    printf("  -n,  --numbers                Count number characters (0-9) anywhere in the address\n\n");
+    printf("Modes (optional - default is normal wallet addresses):\n");
+    printf("  -c,  --contract               Search for contract addresses (nonce=0)\n");
+    printf("  -c2, --contract2              Search for CREATE2 contract addresses\n");
+    printf("  -c3, --contract3              Search for CREATE3 proxy contract addresses\n\n");
+    printf("Pattern Matching (optional - 3x scoring weight per matching character):\n");
+    printf("  -p,  --prefix <pattern>       Match addresses starting with pattern (e.g., 'cafe', '0xdead')\n");
+    printf("  -s,  --suffix <pattern>       Match addresses ending with pattern (e.g., 'beef', '1337')\n\n");
+    printf("GPU Configuration (required):\n");
+    printf("  -d,  --device <number>        Use GPU device <number> (can specify multiple times)\n\n");
+    printf("Contract Options (required for --contract2 and --contract3):\n");
+    printf("  -b,  --bytecode <file>        Contract bytecode file (hex format)\n");
+    printf("  -a,  --address <address>      Origin/sender contract address\n");
+    printf("  -da, --deployer-address <addr> Deployer contract address (--contract3 only)\n\n");
+    printf("Performance:\n");
+    printf("  -w,  --work-scale <num>       Scale work per kernel (default: 15)\n\n");
+    printf("Other:\n");
+    printf("  -h,  --help                   Show this help message\n\n");
+    printf("Examples:\n");
+    printf("  ./vanity -lz -d 0                              # Find addresses with leading zeros\n");
+    printf("  ./vanity -lc 1 -d 0                            # Find addresses with leading 1s\n");
+    printf("  ./vanity -p cafe -d 0                          # Find addresses starting with 'cafe'\n");
+    printf("  ./vanity -s beef -d 0                          # Find addresses ending with 'beef'\n");
+    printf("  ./vanity -p dead -s beef -d 0                  # Find 0xdead...beef addresses\n");
+    printf("  ./vanity -p cafe -lz -d 0                      # Find 0xcafe0000... (zeros after prefix)\n");
+    printf("  ./vanity -p dead -lc 1 -d 0                    # Find 0xdead1111... (1s after prefix)\n");
+    printf("  ./vanity -lz -s beef -d 0 -d 1                 # Leading zeros + suffix on 2 GPUs\n");
+    printf("  ./vanity -z -d 0 -d 1 -d 2 -w 17               # Multi-GPU with custom work scale\n");
+    printf("  ./vanity -l -d 0                               # Find addresses with most letters (a-f)\n");
+    printf("  ./vanity -n -d 0                               # Find addresses with most numbers (0-9)\n\n");
+    printf("Scoring:\n");
+    printf("  - Leading zeros: 1 point per hex character (nibble, counted after prefix if used)\n");
+    printf("  - Leading char:  1 point per matching character (counted after prefix if used)\n");
+    printf("  - Zero bytes:    1 point per zero byte anywhere in address\n");
+    printf("  - Letters:       1 point per letter character (a-f) anywhere in address\n");
+    printf("  - Numbers:       1 point per number character (0-9) anywhere in address\n");
+    printf("  - Prefix match:  3 points per matching character (stops at first mismatch)\n");
+    printf("  - Suffix match:  3 points per matching character (stops at first mismatch)\n");
+    printf("  - Scores are cumulative: -p cafe -lz scores prefix + zeros after it\n");
+    printf("  - Max 10 results printed per score level\n\n");
+}
 
 int main(int argc, char *argv[]) {
-    int score_method = -1; // 0 = leading zeroes, 1 = zeros
+    // Show help if no arguments provided
+    if (argc == 1) {
+        print_help();
+        return 0;
+    }
+
+    int score_method = -1; // 0 = leading zeroes, 1 = zeros, 2 = leading char
     int mode = 0; // 0 = address, 1 = contract, 2 = create2 contract, 3 = create3 proxy contract
     char* input_file = 0;
     char* input_address = 0;
     char* input_deployer_address = 0;
+    char* input_prefix = 0;
+    char* input_suffix = 0;
+    char* input_leading_char = 0;
+
+    uint8_t host_prefix[40];  // prefix nibbles
+    int host_prefix_len = 0;
+    uint8_t host_suffix[40];  // suffix nibbles, reversed
+    int host_suffix_len = 0;
+    uint32_t host_leading_char_target = 0;  // target nibble for leading char
 
     int num_devices = 0;
-    int device_ids[10];
+    int device_ids[32];
 
     for (int i = 1; i < argc;) {
-        if (strcmp(argv[i], "--device") == 0 || strcmp(argv[i], "-d") == 0) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_help();
+            return 0;
+        } else if (strcmp(argv[i], "--device") == 0 || strcmp(argv[i], "-d") == 0) {
             device_ids[num_devices++] = atoi(argv[i + 1]);
             i += 2;
         } else if (strcmp(argv[i], "--leading-zeros") == 0 || strcmp(argv[i], "-lz") == 0) {
+            if (score_method != -1) {
+                printf("Error: Cannot use multiple scoring methods (-lz, -z, -lc, -l, -n) together\n");
+                return 1;
+            }
             score_method = 0;
             i++;
         } else if (strcmp(argv[i], "--zeros") == 0 || strcmp(argv[i], "-z") == 0) {
+            if (score_method != -1) {
+                printf("Error: Cannot use multiple scoring methods (-lz, -z, -lc, -l, -n) together\n");
+                return 1;
+            }
             score_method = 1;
+            i++;
+        } else if (strcmp(argv[i], "--leading-char") == 0 || strcmp(argv[i], "-lc") == 0) {
+            if (score_method != -1) {
+                printf("Error: Cannot use multiple scoring methods (-lz, -z, -lc, -l, -n) together\n");
+                return 1;
+            }
+            score_method = 2;
+            input_leading_char = argv[i + 1];
+            i += 2;
+        } else if (strcmp(argv[i], "--letters") == 0 || strcmp(argv[i], "-l") == 0) {
+            if (score_method != -1) {
+                printf("Error: Cannot use multiple scoring methods (-lz, -z, -lc, -l, -n) together\n");
+                return 1;
+            }
+            score_method = 3;
+            i++;
+        } else if (strcmp(argv[i], "--numbers") == 0 || strcmp(argv[i], "-n") == 0) {
+            if (score_method != -1) {
+                printf("Error: Cannot use multiple scoring methods (-lz, -z, -lc, -l, -n) together\n");
+                return 1;
+            }
+            score_method = 4;
             i++;
         } else if (strcmp(argv[i], "--contract") == 0 || strcmp(argv[i], "-c") == 0) {
             mode = 1;
@@ -568,6 +781,12 @@ int main(int argc, char *argv[]) {
         } else if  (strcmp(argv[i], "--work-scale") == 0 || strcmp(argv[i], "-w") == 0) {
             GRID_SIZE = 1U << atoi(argv[i + 1]);
             i += 2;
+        } else if (strcmp(argv[i], "--prefix") == 0 || strcmp(argv[i], "-p") == 0) {
+            input_prefix = argv[i + 1];
+            i += 2;
+        } else if (strcmp(argv[i], "--suffix") == 0 || strcmp(argv[i], "-s") == 0) {
+            input_suffix = argv[i + 1];
+            i += 2;
         } else {
             i++;
         }
@@ -578,8 +797,10 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    if (score_method == -1) {
-        printf("No scoring method was specified\n");
+    // Scoring method is optional if prefix or suffix is provided
+    if (score_method == -1 && !input_prefix && !input_suffix) {
+        printf("No scoring method or pattern was specified\n");
+        printf("You must use one of: --leading-zeros, --leading-char, --zeros, --letters, --numbers, --prefix, or --suffix\n");
         return 1;
     }
 
@@ -601,7 +822,156 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    // Parse leading char if provided
+    if (score_method == 2) {
+        if (!input_leading_char) {
+            printf("You must specify a target character when using --leading-char\n");
+            return 1;
+        }
 
+        // Skip 0x prefix if present
+        if (strlen(input_leading_char) >= 2 && input_leading_char[0] == '0' && input_leading_char[1] == 'x') {
+            input_leading_char += 2;
+        }
+
+        if (strlen(input_leading_char) != 1) {
+            printf("Leading char must be exactly one hex character (0-9, a-f)\n");
+            return 1;
+        }
+
+        char c = input_leading_char[0];
+        if (c >= '0' && c <= '9') {
+            host_leading_char_target = c - '0';
+        } else if (c >= 'a' && c <= 'f') {
+            host_leading_char_target = c - 'a' + 10;
+        } else if (c >= 'A' && c <= 'F') {
+            host_leading_char_target = c - 'A' + 10;
+        } else {
+            printf("Invalid hex character '%c' for leading char\n", c);
+            return 1;
+        }
+
+        // Will be shown in summary below
+    }
+
+    // Parse prefix if provided
+    if (input_prefix) {
+        // Skip 0x prefix if present
+        if (strlen(input_prefix) >= 2 && input_prefix[0] == '0' && input_prefix[1] == 'x') {
+            input_prefix += 2;
+        }
+        host_prefix_len = strlen(input_prefix);
+        if (host_prefix_len > 40) {
+            printf("Prefix cannot be longer than 40 hex characters (20 bytes)\n");
+            return 1;
+        }
+        if (host_prefix_len == 0) {
+            printf("Prefix cannot be empty\n");
+            return 1;
+        }
+
+        // Parse prefix into nibbles (forward order)
+        for (int i = 0; i < host_prefix_len; i++) {
+            char c = input_prefix[i];
+            uint8_t nibble;
+            if (c >= '0' && c <= '9') {
+                nibble = c - '0';
+            } else if (c >= 'a' && c <= 'f') {
+                nibble = c - 'a' + 10;
+            } else if (c >= 'A' && c <= 'F') {
+                nibble = c - 'A' + 10;
+            } else {
+                printf("Invalid hex character '%c' in prefix\n", c);
+                return 1;
+            }
+            host_prefix[i] = nibble;
+        }
+        // Will be shown in summary below
+    }
+
+    // Parse suffix if provided
+    if (input_suffix) {
+        // Skip 0x prefix if present
+        if (strlen(input_suffix) >= 2 && input_suffix[0] == '0' && input_suffix[1] == 'x') {
+            input_suffix += 2;
+        }
+        host_suffix_len = strlen(input_suffix);
+        if (host_suffix_len > 40) {
+            printf("Suffix cannot be longer than 40 hex characters (20 bytes)\n");
+            return 1;
+        }
+        if (host_suffix_len == 0) {
+            printf("Suffix cannot be empty\n");
+            return 1;
+        }
+
+        // Parse suffix into nibbles, reversed (last char of suffix at index 0)
+        for (int i = 0; i < host_suffix_len; i++) {
+            char c = input_suffix[host_suffix_len - 1 - i];  // reverse order
+            uint8_t nibble;
+            if (c >= '0' && c <= '9') {
+                nibble = c - '0';
+            } else if (c >= 'a' && c <= 'f') {
+                nibble = c - 'a' + 10;
+            } else if (c >= 'A' && c <= 'F') {
+                nibble = c - 'A' + 10;
+            } else {
+                printf("Invalid hex character '%c' in suffix\n", c);
+                return 1;
+            }
+            host_suffix[i] = nibble;
+        }
+        // Will be shown in summary below
+    }
+
+    // Validate scoring method and prefix/suffix combinations
+    if (input_prefix && host_prefix_len > 0) {
+        // Check for non-useful combinations: prefix already includes the pattern
+        if (score_method == 0) {
+            // Check if prefix starts with zeros
+            bool all_zeros = true;
+            for (int i = 0; i < host_prefix_len; i++) {
+                if (host_prefix[i] != 0) {
+                    all_zeros = false;
+                    break;
+                }
+            }
+            if (all_zeros) {
+                printf("Warning: Using --leading-zeros with all-zero prefix '%s' is inefficient\n", input_prefix);
+                printf("         The prefix already scores these zeros at 3x weight (%d pts)\n", host_prefix_len * 3);
+                printf("         Additional zeros after the prefix score at 1x weight\n");
+                printf("         Consider using just --prefix %s if you don't need extra zeros\n", input_prefix);
+                printf("\nContinue anyway? (y/n): ");
+                char response;
+                if (scanf(" %c", &response) != 1 || (response != 'y' && response != 'Y')) {
+                    return 1;
+                }
+            }
+        }
+
+        if (score_method == 2) {
+            // Check if prefix is all the same character as leading char
+            bool all_same = true;
+            for (int i = 0; i < host_prefix_len; i++) {
+                if (host_prefix[i] != host_leading_char_target) {
+                    all_same = false;
+                    break;
+                }
+            }
+            if (all_same) {
+                char target_char = (host_leading_char_target < 10) ? ('0' + host_leading_char_target) : ('a' + host_leading_char_target - 10);
+                printf("Warning: Using --leading-char %c with all-%c prefix '%s' is inefficient\n", target_char, target_char, input_prefix);
+                printf("         The prefix already scores these characters at 3x weight (%d pts)\n", host_prefix_len * 3);
+                printf("         Additional '%c's after the prefix score at 1x weight\n", target_char);
+                printf("         Consider using just --prefix %s if you don't need extra '%c's\n", input_prefix, target_char);
+                printf("\nContinue anyway? (y/n): ");
+                char response;
+                if (scanf(" %c", &response) != 1 || (response != 'y' && response != 'Y')) {
+                    return 1;
+                }
+            }
+        }
+    }
 
     for (int i = 0; i < num_devices; i++) {
         cudaError_t e = cudaSetDevice(device_ids[i]);
@@ -714,6 +1084,65 @@ int main(int argc, char *argv[]) {
     }
     #undef nothex
 
+    // Copy prefix, suffix, and leading char data to all devices
+    for (int i = 0; i < num_devices; i++) {
+        cudaSetDevice(device_ids[i]);
+        cudaMemcpyToSymbol(device_prefix, host_prefix, sizeof(host_prefix));
+        cudaMemcpyToSymbol(device_prefix_len, &host_prefix_len, sizeof(int));
+        cudaMemcpyToSymbol(device_suffix, host_suffix, sizeof(host_suffix));
+        cudaMemcpyToSymbol(device_suffix_len, &host_suffix_len, sizeof(int));
+        cudaMemcpyToSymbol(device_leading_char_target, &host_leading_char_target, sizeof(uint32_t));
+    }
+
+    // Print formatted summary
+    printf("\n");
+    printf("Starting vanity address generation on %d GPU%s\n", num_devices, num_devices == 1 ? "" : "s");
+
+    // Type
+    printf("  Type:     ");
+    if (mode == 0) printf("Address\n");
+    else if (mode == 1) printf("Contract (nonce=0)\n");
+    else if (mode == 2) printf("CREATE2\n");
+    else if (mode == 3) printf("CREATE3\n");
+
+    // Scoring method
+    printf("  Scoring:  ");
+    if (score_method == 0) printf("Leading Zeros");
+    else if (score_method == 1) printf("Zero Bytes");
+    else if (score_method == 2) {
+        char c = (host_leading_char_target < 10) ? ('0' + host_leading_char_target) : ('a' + host_leading_char_target - 10);
+        printf("Leading Character '%c'", c);
+    }
+    else if (score_method == 3) printf("Letters (a-f)");
+    else if (score_method == 4) printf("Numbers (0-9)");
+    else printf("None");
+
+    // Add pattern bonuses
+    bool has_pattern = false;
+    if (input_prefix && host_prefix_len > 0) {
+        if (!has_pattern) printf(" + Patterns");
+        has_pattern = true;
+    }
+    if (input_suffix && host_suffix_len > 0) {
+        if (!has_pattern) printf(" + Patterns");
+        has_pattern = true;
+    }
+    printf("\n");
+
+    // Patterns
+    if (has_pattern) {
+        printf("  Patterns: ");
+        if (input_prefix && host_prefix_len > 0) {
+            printf("Prefix: 0x%s (bonus: %d)", input_prefix, host_prefix_len * 3);
+        }
+        if (input_suffix && host_suffix_len > 0) {
+            if (input_prefix && host_prefix_len > 0) printf(" & ");
+            printf("Suffix: %s (bonus: %d)", input_suffix, host_suffix_len * 3);
+        }
+        printf("\n");
+    }
+
+    printf("\n");
 
     std::vector<std::thread> threads;
     uint64_t global_start_time = milliseconds();
@@ -723,6 +1152,7 @@ int main(int argc, char *argv[]) {
     }
 
     double speeds[100];
+    int score_print_count[256] = {0};  // track prints per score (max 10 per score)
     while(true) {
         message_queue_mutex.lock();
         if (message_queue.size() == 0) {
@@ -762,6 +1192,12 @@ int main(int argc, char *argv[]) {
                             int score = m.scores[i];
                             Address a = addresses[i];
                             uint64_t time = (m.time - global_start_time) / 1000;
+
+                            // Limit to 10 prints per score
+                            if (score < 256 && score_print_count[score] >= 10) {
+                                continue;
+                            }
+                            score_print_count[score]++;
 
                             if (mode == 0 || mode == 1) {
                                 printf("Elapsed: %06u Score: %02u Private Key: 0x%08x%08x%08x%08x%08x%08x%08x%08x Address: 0x%08x%08x%08x%08x%08x\n", (uint32_t)time, score, k.a, k.b, k.c, k.d, k.e, k.f, k.g, k.h, a.a, a.b, a.c, a.d, a.e);
